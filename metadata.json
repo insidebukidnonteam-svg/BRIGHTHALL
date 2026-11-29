@@ -1,0 +1,11 @@
+{
+  "name": "BrightHall",
+  "description": "Vibrant live online classroom and video seminar platform with interactive whiteboard, live polls, and real-time meeting rooms.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
