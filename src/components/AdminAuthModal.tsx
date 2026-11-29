@@ -102,7 +102,9 @@ export function AdminAuthModal({
   }, [propGradeOptions, propHandledOptions]);
 
   useEffect(() => {
-    if (!isBootstrap) {
+    if (isBootstrap) {
+      setTab('owner');
+    } else {
       setTab(initialTab);
     }
   }, [initialTab, isBootstrap]);

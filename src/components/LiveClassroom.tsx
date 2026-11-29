@@ -67,6 +67,7 @@ interface LiveClassroomProps {
   localStream: MediaStream | null;
   authToken: string | null;
   canSwitchProfiles: boolean;
+  websocketSupported?: boolean;
   onRoleChange?: (role: ParticipantRole, displayName: string) => void;
   onAnnouncementsSync?: (announcements: Announcement[]) => void;
   onLeave: () => void;
@@ -94,6 +95,7 @@ export function LiveClassroom({
   localStream,
   authToken,
   canSwitchProfiles,
+  websocketSupported = true,
   onRoleChange,
   onAnnouncementsSync,
   onLeave,
@@ -306,12 +308,35 @@ export function LiveClassroom({
     [participants]
   );
 
-  const sendWs = useCallback((payload: Record<string, unknown>) => {
-    const sock = wsRef.current;
-    if (sock && sock.readyState === WebSocket.OPEN) {
-      sock.send(JSON.stringify(payload));
-    }
-  }, []);
+  const sendWs = useCallback(
+    (payload: Record<string, unknown>) => {
+      const sock = wsRef.current;
+      if (sock && sock.readyState === WebSocket.OPEN) {
+        sock.send(JSON.stringify(payload));
+        return;
+      }
+      const actionType = String(payload.type ?? '');
+      if (
+        !actionType ||
+        actionType === 'webrtc:signal' ||
+        actionType === 'reaction:send'
+      ) {
+        return;
+      }
+      void fetch(`/api/rooms/${encodeURIComponent(session.code)}/action`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+        },
+        body: JSON.stringify({
+          clientId,
+          action: payload,
+        }),
+      }).catch(() => {});
+    },
+    [clientId, session.code]
+  );
 
   const showNotice = useCallback((text: string) => {
     setNotice(text);
@@ -494,10 +519,134 @@ export function LiveClassroom({
     [ensurePeerConnection, sendWs]
   );
 
-  // Connect WebSocket room & WebRTC signaling
+  // Connect WebSocket room & WebRTC signaling (with clean HTTP fallback when WS is unavailable)
   useEffect(() => {
     let active = true;
     let reconnectTimer: number | null = null;
+    let httpPollTimer: number | null = null;
+    let wsEverOpened = false;
+
+    const applyRoomSyncPayload = (data: Record<string, unknown>, initiateWebRtcOffers: boolean) => {
+      if (typeof data.startedAt === 'number') setStartedAt(data.startedAt);
+      const nextSharerId = (data.screenSharerId as string | null) ?? null;
+      const nextStreamId = (data.screenStreamId as string | null) ?? null;
+      screenSharerIdRef.current = nextSharerId;
+      screenStreamIdRef.current = nextStreamId;
+      setScreenSharerId(nextSharerId);
+      setScreenStreamId(nextStreamId);
+
+      if (Array.isArray(data.participants)) {
+        const list = (data.participants as Participant[]).map((p) => ({
+          ...p,
+          isSelf: p.id === clientId,
+        }));
+        setParticipants(list);
+
+        const selfSynced = list.find((p) => p.id === clientId);
+        if (
+          selfSynced &&
+          (selfSynced.role !== preJoinRef.current.role ||
+            selfSynced.name !== preJoinRef.current.displayName)
+        ) {
+          onRoleChangeRef.current?.(selfSynced.role, selfSynced.name);
+        }
+
+        if (initiateWebRtcOffers) {
+          for (const p of list) {
+            if (p.id !== clientId && clientId > p.id) {
+              createAndSendOffer(p.id);
+            }
+          }
+        }
+      }
+
+      if (Array.isArray(data.messages)) {
+        const incomingList = data.messages as ChatMessage[];
+        const mapped = incomingList.map((m) => ({
+          ...m,
+          isSelf: m.senderId
+            ? m.senderId === clientId
+            : m.senderName === preJoinRef.current.displayName,
+        }));
+        let newlyAddedFromOthers = 0;
+        for (const m of mapped) {
+          if (!seenMessageIdsRef.current.has(m.id)) {
+            seenMessageIdsRef.current.add(m.id);
+            if (!m.isSelf) newlyAddedFromOthers += 1;
+          }
+        }
+        setMessages(mapped);
+        if (isChatVisibleRef.current) {
+          setUnreadCount(0);
+        } else if (newlyAddedFromOthers > 0) {
+          setUnreadCount((prev) => prev + newlyAddedFromOthers);
+        }
+      }
+
+      if (data.poll) {
+        setPoll((prev) => ({
+          ...(data.poll as ClassPoll),
+          votedOptionId: prev.votedOptionId ?? null,
+        }));
+      }
+      if (Array.isArray(data.strokes)) {
+        setStrokes(data.strokes as WhiteboardStroke[]);
+      }
+    };
+
+    const startHttpRoomFallback = async () => {
+      if (!active || httpPollTimer !== null) return;
+      const settings = preJoinRef.current;
+      try {
+        const joinRes = await fetch(`/api/rooms/${encodeURIComponent(session.code)}/join`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(authTokenRef.current ? { Authorization: `Bearer ${authTokenRef.current}` } : {}),
+          },
+          body: JSON.stringify({
+            clientId,
+            authToken: authTokenRef.current ?? undefined,
+            participant: {
+              id: clientId,
+              name: settings.displayName,
+              role: settings.role,
+              isMuted: settings.isMuted,
+              isCameraOn: settings.isCameraOn,
+              isHandRaised: false,
+              isSpeaking: !settings.isMuted,
+              avatarUrl: settings.avatarUrl,
+              initials: getInitials(settings.displayName),
+              accentHue: '#FFD426',
+            },
+          }),
+        });
+        if (joinRes.ok && active) {
+          const joinData = (await joinRes.json().catch(() => null)) as Record<string, unknown> | null;
+          if (joinData) {
+            applyRoomSyncPayload(joinData, false);
+          }
+        }
+      } catch {
+        // Keep local self tile usable if offline
+      }
+
+      if (!active || httpPollTimer !== null) return;
+      httpPollTimer = window.setInterval(async () => {
+        if (!active || document.visibilityState !== 'visible') return;
+        try {
+          const stateRes = await fetch(`/api/rooms/${encodeURIComponent(session.code)}/state`);
+          if (stateRes.ok && active) {
+            const stateData = (await stateRes.json().catch(() => null)) as Record<string, unknown> | null;
+            if (stateData) {
+              applyRoomSyncPayload(stateData, false);
+            }
+          }
+        } catch {
+          // Ignore transient polling errors
+        }
+      }, 2500);
+    };
 
     function connect() {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -505,6 +654,7 @@ export function LiveClassroom({
       wsRef.current = ws;
 
       ws.onopen = () => {
+        wsEverOpened = true;
         const settings = preJoinRef.current;
         ws.send(
           JSON.stringify({
@@ -545,61 +695,7 @@ export function LiveClassroom({
         }
 
         if (type === 'room:sync') {
-          if (typeof data.startedAt === 'number') setStartedAt(data.startedAt);
-          const nextSharerId = (data.screenSharerId as string | null) ?? null;
-          const nextStreamId = (data.screenStreamId as string | null) ?? null;
-          screenSharerIdRef.current = nextSharerId;
-          screenStreamIdRef.current = nextStreamId;
-          setScreenSharerId(nextSharerId);
-          setScreenStreamId(nextStreamId);
-
-          if (Array.isArray(data.participants)) {
-            const list = (data.participants as Participant[]).map((p) => ({
-              ...p,
-              isSelf: p.id === clientId,
-            }));
-            setParticipants(list);
-
-            const selfSynced = list.find((p) => p.id === clientId);
-            if (
-              selfSynced &&
-              (selfSynced.role !== preJoinRef.current.role ||
-                selfSynced.name !== preJoinRef.current.displayName)
-            ) {
-              onRoleChangeRef.current?.(selfSynced.role, selfSynced.name);
-            }
-
-            // Connect to existing peers (deterministic offer initiator: newcomer initiates to peers with smaller id)
-            for (const p of list) {
-              if (p.id !== clientId && clientId > p.id) {
-                createAndSendOffer(p.id);
-              }
-            }
-          }
-          if (Array.isArray(data.messages)) {
-            const mapped = (data.messages as ChatMessage[]).map((m) => ({
-              ...m,
-              isSelf: m.senderId
-                ? m.senderId === clientId
-                : m.senderName === preJoinRef.current.displayName,
-            }));
-            seenMessageIdsRef.current = new Set(mapped.map((m) => m.id));
-            setMessages(mapped);
-            if (!isChatVisibleRef.current) {
-              setUnreadCount(mapped.filter((m) => !m.isSelf).length);
-            } else {
-              setUnreadCount(0);
-            }
-          }
-          if (data.poll) {
-            setPoll((prev) => ({
-              ...(data.poll as ClassPoll),
-              votedOptionId: prev.votedOptionId ?? null,
-            }));
-          }
-          if (Array.isArray(data.strokes)) {
-            setStrokes(data.strokes as WhiteboardStroke[]);
-          }
+          applyRoomSyncPayload(data, true);
           return;
         }
 
@@ -662,7 +758,6 @@ export function LiveClassroom({
           if (!nextSharerId) {
             setRemoteScreenStream(null);
           } else if (nextSharerId !== clientId && nextStreamId) {
-            // If WebRTC ontrack already landed right before screen-state, promote it cleanly
             const candidate = remoteStreamsRef.current[nextSharerId];
             if (candidate && candidate.id === nextStreamId) {
               setRemoteScreenStream(candidate);
@@ -781,7 +876,6 @@ export function LiveClassroom({
               const offerCollision =
                 makingOfferRef.current.get(fromId) || pc.signalingState !== 'stable';
               if (!polite && offerCollision) {
-                // Impolite peer ignores colliding offer; polite peer rolls back
                 return;
               }
               if (offerCollision) {
@@ -839,17 +933,34 @@ export function LiveClassroom({
 
       ws.onclose = () => {
         if (!active) return;
+        if (!wsEverOpened) {
+          void startHttpRoomFallback();
+          return;
+        }
         reconnectTimer = window.setTimeout(connect, 2000);
       };
     }
 
-    connect();
+    if (websocketSupported) {
+      connect();
+    } else {
+      void startHttpRoomFallback();
+    }
 
     return () => {
       active = false;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (httpPollTimer) window.clearInterval(httpPollTimer);
       wsRef.current?.close();
       wsRef.current = null;
+      if (!wsEverOpened) {
+        fetch(`/api/rooms/${encodeURIComponent(session.code)}/leave`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ clientId }),
+          keepalive: true,
+        }).catch(() => {});
+      }
       for (const peerId of Array.from(peersRef.current.keys())) {
         closePeerConnection(peerId);
       }
@@ -862,6 +973,7 @@ export function LiveClassroom({
     sendWs,
     session.code,
     showNotice,
+    websocketSupported,
   ]);
 
   const cleanupScreenResources = useCallback(() => {

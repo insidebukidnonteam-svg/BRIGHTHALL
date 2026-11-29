@@ -521,3 +521,73 @@ export function removeRegistrationOption(
   return { valid: true, options: updated };
 }
 
+export function parseApiJsonPayload<T>(params: {
+  ok: boolean;
+  status: number;
+  rawText: string;
+  fallbackError: string;
+}): { ok: boolean; status: number; data: T | null; error?: string } {
+  let parsed: T | null = null;
+  const trimmed = params.rawText.trim();
+  if (trimmed) {
+    try {
+      parsed = JSON.parse(trimmed) as T;
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (params.ok) {
+    return { ok: true, status: params.status, data: parsed };
+  }
+
+  const parsedError =
+    parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
+      ? (parsed as { error: string }).error
+      : undefined;
+
+  if (parsedError) {
+    return { ok: false, status: params.status, data: parsed, error: parsedError };
+  }
+  if (params.status === 413) {
+    return {
+      ok: false,
+      status: params.status,
+      data: parsed,
+      error: 'Uploaded file or request payload is too large for the server limit.',
+    };
+  }
+  if (params.status === 404) {
+    return {
+      ok: false,
+      status: params.status,
+      data: parsed,
+      error: 'API endpoint not found (404). Verify backend routes are deployed.',
+    };
+  }
+  return {
+    ok: false,
+    status: params.status,
+    data: parsed,
+    error: `${params.fallbackError} (HTTP ${params.status}).`,
+  };
+}
+
+export async function readApiJson<T>(
+  res: Response,
+  fallbackError = 'Request failed'
+): Promise<{ ok: boolean; status: number; data: T | null; error?: string }> {
+  let rawText = '';
+  try {
+    rawText = await res.text();
+  } catch {
+    rawText = '';
+  }
+  return parseApiJsonPayload<T>({
+    ok: res.ok,
+    status: res.status,
+    rawText,
+    fallbackError,
+  });
+}
+

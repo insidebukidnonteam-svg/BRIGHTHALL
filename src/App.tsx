@@ -36,6 +36,7 @@ import {
   getProfileForRole,
   parseRoomFromSearch,
   PROFILE_PRESETS,
+  readApiJson,
   sanitizeAvatarUrl,
 } from './utils/classroom';
 
@@ -133,6 +134,7 @@ export default function App() {
   const [callCameraOn, setCallCameraOn] = useState(true);
   const [callLocalStream, setCallLocalStream] = useState<MediaStream | null>(null);
   const [callRemoteStream, setCallRemoteStream] = useState<MediaStream | null>(null);
+  const [websocketSupported, setWebsocketSupported] = useState(true);
 
   const globalWsRef = useRef<WebSocket | null>(null);
   const callPcRef = useRef<RTCPeerConnection | null>(null);
@@ -322,16 +324,17 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [activeCall]);
 
-  // Fetch classes, announcements, auth status, contacts, and direct messages on mount + subscribe to global WS updates
+  // Fetch classes, announcements, auth status, contacts, options, and direct messages + subscribe to WS or HTTP polling fallback
   useEffect(() => {
     let active = true;
+    let pollTimer: number | null = null;
+    let openedOnce = false;
 
-    async function fetchInitialData() {
+    const applySnapshotFromEndpoints = async () => {
       try {
-        const [clsRes, annRes, authRes, cntRes, dmRes, optRes] = await Promise.all([
+        const [clsRes, annRes, cntRes, dmRes, optRes] = await Promise.all([
           fetch('/api/classes'),
           fetch('/api/announcements'),
-          fetch('/api/admin/status'),
           fetch('/api/contacts'),
           fetch('/api/direct-messages'),
           fetch('/api/options'),
@@ -346,12 +349,6 @@ export default function App() {
           const annData = (await annRes.json()) as { announcements?: Announcement[] };
           if (active && Array.isArray(annData.announcements)) {
             setAnnouncements(annData.announcements);
-          }
-        }
-        if (authRes.ok) {
-          const authData = (await authRes.json()) as AdminAuthStatus;
-          if (active) {
-            setAdminAuthStatus(authData);
           }
         }
         if (cntRes.ok) {
@@ -377,186 +374,246 @@ export default function App() {
           }
         }
       } catch {
-        // Keep defaults if offline
-      }
-    }
-
-    fetchInitialData();
-
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
-    globalWsRef.current = ws;
-
-    ws.onopen = () => {
-      if (!active) return;
-      if (userNameRef.current.trim().length >= 2) {
-        ws.send(
-          JSON.stringify({
-            type: 'presence:identify',
-            name: userNameRef.current.trim(),
-            avatarUrl: userAvatarRef.current,
-            role: userRoleRef.current === 'Instructor' ? 'Teacher' : 'Student',
-          })
-        );
+        // Keep current state if offline
       }
     };
 
-    ws.onmessage = async (event) => {
-      if (!active) return;
-      try {
-        const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
-        if (msg.type === 'announcements:updated' && Array.isArray(msg.announcements)) {
-          setAnnouncements(msg.announcements as Announcement[]);
-        } else if (msg.type === 'classes:updated' && Array.isArray(msg.classes)) {
-          setClasses(msg.classes as ClassSession[]);
-        } else if (msg.type === 'contacts:updated' && Array.isArray(msg.contacts)) {
-          setContacts(msg.contacts as UserContact[]);
-        } else if (msg.type === 'options:updated') {
-          if (Array.isArray(msg.grades) && msg.grades.length > 0) {
-            setGradeOptions(msg.grades as string[]);
-          }
-          if (Array.isArray(msg.handled) && msg.handled.length > 0) {
-            setHandledOptions(msg.handled as string[]);
-          }
-        } else if (msg.type === 'dm:received' && msg.message) {
-          const incoming = msg.message as DirectMessage;
-          setDirectMessages((prev) =>
-            prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]
-          );
-        } else if (msg.type === 'call:peer-offline') {
-          cleanupCallResources();
-          setActiveCall(null);
-          setCallNotice(
-            typeof msg.message === 'string'
-              ? msg.message
-              : 'Recipient is currently offline.'
-          );
-        } else if (msg.type === 'call:incoming') {
-          const callId = String(msg.callId ?? '');
-          const callerName = String(msg.callerName ?? 'Unknown');
-          const callerAvatar = sanitizeAvatarUrl(msg.callerAvatar);
-          const callerRole = typeof msg.callerRole === 'string' ? msg.callerRole : 'Member';
-          const callType: CallType = msg.callType === 'video' ? 'video' : 'audio';
+    const startHttpPollingFallback = () => {
+      if (pollTimer !== null || !active) return;
+      pollTimer = window.setInterval(() => {
+        if (!active || document.visibilityState !== 'visible') return;
+        void applySnapshotFromEndpoints();
+      }, 5000);
+    };
 
-          if (activeCallRef.current) {
-            ws.send(
-              JSON.stringify({
-                type: 'call:decline',
-                callId,
-                callerName,
-                calleeName: userNameRef.current,
-                reason: 'Busy on another call.',
-              })
-            );
-            return;
-          }
-          setIncomingCall({
-            callId,
-            callerName,
-            callerAvatar,
-            callerRole,
-            type: callType,
-          });
-        } else if (msg.type === 'call:accepted') {
-          const current = activeCallRef.current;
-          if (!current || current.callId !== msg.callId) return;
-          const calleeAvatar = sanitizeAvatarUrl(msg.calleeAvatar) ?? current.peerAvatar;
-          setActiveCall((prev) =>
-            prev ? { ...prev, status: 'connected', peerAvatar: calleeAvatar } : null
+    const connectWebSocket = () => {
+      if (!active) return;
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      globalWsRef.current = ws;
+
+      ws.onopen = () => {
+        if (!active) return;
+        openedOnce = true;
+        setWebsocketSupported(true);
+        if (userNameRef.current.trim().length >= 2) {
+          ws.send(
+            JSON.stringify({
+              type: 'presence:identify',
+              name: userNameRef.current.trim(),
+              avatarUrl: userAvatarRef.current,
+              role: userRoleRef.current === 'Instructor' ? 'Teacher' : 'Student',
+            })
           );
-          try {
-            const stream = callLocalStreamRef.current ?? (await acquireCallMedia(current.type));
-            const pc = createCallPeerConnection(current.callId, current.peerName, stream);
-            if (pc) {
-              const offer = await pc.createOffer();
-              await pc.setLocalDescription(offer);
-              ws.send(
-                JSON.stringify({
-                  type: 'call:signal',
-                  callId: current.callId,
-                  toName: current.peerName,
-                  fromName: userNameRef.current,
-                  signalType: 'offer',
-                  payload: offer,
-                })
-              );
+        }
+      };
+
+      ws.onmessage = async (event) => {
+        if (!active) return;
+        try {
+          const msg = JSON.parse(String(event.data)) as Record<string, unknown>;
+          if (msg.type === 'announcements:updated' && Array.isArray(msg.announcements)) {
+            setAnnouncements(msg.announcements as Announcement[]);
+          } else if (msg.type === 'classes:updated' && Array.isArray(msg.classes)) {
+            setClasses(msg.classes as ClassSession[]);
+          } else if (msg.type === 'contacts:updated' && Array.isArray(msg.contacts)) {
+            setContacts(msg.contacts as UserContact[]);
+          } else if (msg.type === 'options:updated') {
+            if (Array.isArray(msg.grades) && msg.grades.length > 0) {
+              setGradeOptions(msg.grades as string[]);
             }
-          } catch {
-            // Keep connected call UI active even if media hardware is unavailable
-          }
-        } else if (msg.type === 'call:declined') {
-          const current = activeCallRef.current;
-          if (current && current.callId === msg.callId) {
+            if (Array.isArray(msg.handled) && msg.handled.length > 0) {
+              setHandledOptions(msg.handled as string[]);
+            }
+          } else if (msg.type === 'dm:received' && msg.message) {
+            const incoming = msg.message as DirectMessage;
+            setDirectMessages((prev) =>
+              prev.some((m) => m.id === incoming.id) ? prev : [...prev, incoming]
+            );
+          } else if (msg.type === 'call:peer-offline') {
             cleanupCallResources();
             setActiveCall(null);
             setCallNotice(
-              typeof msg.reason === 'string'
-                ? `${msg.calleeName ?? current.peerName}: ${msg.reason}`
-                : 'Call was declined.'
+              typeof msg.message === 'string'
+                ? msg.message
+                : 'Recipient is currently offline.'
             );
-          }
-        } else if (msg.type === 'call:ended') {
-          const current = activeCallRef.current;
-          if (current && current.callId === msg.callId) {
-            cleanupCallResources();
-            setActiveCall(null);
-          }
-          setIncomingCall((prev) => (prev?.callId === msg.callId ? null : prev));
-        } else if (msg.type === 'call:signal') {
-          const current = activeCallRef.current;
-          if (!current || current.callId !== msg.callId) return;
-          const signalType = String(msg.signalType ?? '');
-          const fromName = String(msg.fromName ?? current.peerName);
-          if (signalType === 'offer' && msg.payload) {
-            const stream = callLocalStreamRef.current ?? (await acquireCallMedia(current.type));
-            const pc = callPcRef.current ?? createCallPeerConnection(current.callId, fromName, stream);
-            if (pc) {
-              await pc.setRemoteDescription(new RTCSessionDescription(msg.payload as RTCSessionDescriptionInit));
-              for (const queued of callIceQueueRef.current) {
-                await pc.addIceCandidate(new RTCIceCandidate(queued)).catch(() => {});
-              }
-              callIceQueueRef.current = [];
-              const answer = await pc.createAnswer();
-              await pc.setLocalDescription(answer);
+          } else if (msg.type === 'call:incoming') {
+            const callId = String(msg.callId ?? '');
+            const callerName = String(msg.callerName ?? 'Unknown');
+            const callerAvatar = sanitizeAvatarUrl(msg.callerAvatar);
+            const callerRole = typeof msg.callerRole === 'string' ? msg.callerRole : 'Member';
+            const callType: CallType = msg.callType === 'video' ? 'video' : 'audio';
+
+            if (activeCallRef.current) {
               ws.send(
                 JSON.stringify({
-                  type: 'call:signal',
-                  callId: current.callId,
-                  toName: fromName,
-                  fromName: userNameRef.current,
-                  signalType: 'answer',
-                  payload: answer,
+                  type: 'call:decline',
+                  callId,
+                  callerName,
+                  calleeName: userNameRef.current,
+                  reason: 'Busy on another call.',
                 })
               );
+              return;
             }
-          } else if (signalType === 'answer' && msg.payload) {
-            const pc = callPcRef.current;
-            if (pc) {
-              await pc.setRemoteDescription(new RTCSessionDescription(msg.payload as RTCSessionDescriptionInit));
-              for (const queued of callIceQueueRef.current) {
-                await pc.addIceCandidate(new RTCIceCandidate(queued)).catch(() => {});
+            setIncomingCall({
+              callId,
+              callerName,
+              callerAvatar,
+              callerRole,
+              type: callType,
+            });
+          } else if (msg.type === 'call:accepted') {
+            const current = activeCallRef.current;
+            if (!current || current.callId !== msg.callId) return;
+            const calleeAvatar = sanitizeAvatarUrl(msg.calleeAvatar) ?? current.peerAvatar;
+            setActiveCall((prev) =>
+              prev ? { ...prev, status: 'connected', peerAvatar: calleeAvatar } : null
+            );
+            try {
+              const stream = callLocalStreamRef.current ?? (await acquireCallMedia(current.type));
+              const pc = createCallPeerConnection(current.callId, current.peerName, stream);
+              if (pc) {
+                const offer = await pc.createOffer();
+                await pc.setLocalDescription(offer);
+                ws.send(
+                  JSON.stringify({
+                    type: 'call:signal',
+                    callId: current.callId,
+                    toName: current.peerName,
+                    fromName: userNameRef.current,
+                    signalType: 'offer',
+                    payload: offer,
+                  })
+                );
               }
-              callIceQueueRef.current = [];
+            } catch {
+              // Keep connected call UI active even if media hardware is unavailable
             }
-          } else if (signalType === 'ice-candidate' && msg.payload) {
-            const pc = callPcRef.current;
-            const candidate = msg.payload as RTCIceCandidateInit;
-            if (pc && pc.remoteDescription) {
-              await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
-            } else {
-              callIceQueueRef.current.push(candidate);
+          } else if (msg.type === 'call:declined') {
+            const current = activeCallRef.current;
+            if (current && current.callId === msg.callId) {
+              cleanupCallResources();
+              setActiveCall(null);
+              setCallNotice(
+                typeof msg.reason === 'string'
+                  ? `${msg.calleeName ?? current.peerName}: ${msg.reason}`
+                  : 'Call was declined.'
+              );
             }
+          } else if (msg.type === 'call:ended') {
+            const current = activeCallRef.current;
+            if (current && current.callId === msg.callId) {
+              cleanupCallResources();
+              setActiveCall(null);
+            }
+            setIncomingCall((prev) => (prev?.callId === msg.callId ? null : prev));
+          } else if (msg.type === 'call:signal') {
+            const current = activeCallRef.current;
+            if (!current || current.callId !== msg.callId) return;
+            const signalType = String(msg.signalType ?? '');
+            const fromName = String(msg.fromName ?? current.peerName);
+            if (signalType === 'offer' && msg.payload) {
+              const stream = callLocalStreamRef.current ?? (await acquireCallMedia(current.type));
+              const pc = callPcRef.current ?? createCallPeerConnection(current.callId, fromName, stream);
+              if (pc) {
+                await pc.setRemoteDescription(new RTCSessionDescription(msg.payload as RTCSessionDescriptionInit));
+                for (const queued of callIceQueueRef.current) {
+                  await pc.addIceCandidate(new RTCIceCandidate(queued)).catch(() => {});
+                }
+                callIceQueueRef.current = [];
+                const answer = await pc.createAnswer();
+                await pc.setLocalDescription(answer);
+                ws.send(
+                  JSON.stringify({
+                    type: 'call:signal',
+                    callId: current.callId,
+                    toName: fromName,
+                    fromName: userNameRef.current,
+                    signalType: 'answer',
+                    payload: answer,
+                  })
+                );
+              }
+            } else if (signalType === 'answer' && msg.payload) {
+              const pc = callPcRef.current;
+              if (pc) {
+                await pc.setRemoteDescription(new RTCSessionDescription(msg.payload as RTCSessionDescriptionInit));
+                for (const queued of callIceQueueRef.current) {
+                  await pc.addIceCandidate(new RTCIceCandidate(queued)).catch(() => {});
+                }
+                callIceQueueRef.current = [];
+              }
+            } else if (signalType === 'ice-candidate' && msg.payload) {
+              const pc = callPcRef.current;
+              const candidate = msg.payload as RTCIceCandidateInit;
+              if (pc && pc.remoteDescription) {
+                await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+              } else {
+                callIceQueueRef.current.push(candidate);
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed packets or transient signaling issues
+        }
+      };
+
+      ws.onclose = () => {
+        if (!active) return;
+        globalWsRef.current = null;
+        if (!openedOnce) {
+          setWebsocketSupported(false);
+          startHttpPollingFallback();
+        }
+      };
+    };
+
+    async function initAppDataAndRealtime() {
+      let wsEnabled = true;
+      try {
+        const [healthRes, authRes] = await Promise.all([
+          fetch('/api/health'),
+          fetch('/api/admin/status'),
+        ]);
+        if (healthRes.ok) {
+          const healthData = (await healthRes.json().catch(() => null)) as {
+            websocketSupported?: boolean;
+          } | null;
+          if (healthData && healthData.websocketSupported === false) {
+            wsEnabled = false;
+          }
+        }
+        if (authRes.ok) {
+          const authData = (await authRes.json().catch(() => null)) as AdminAuthStatus | null;
+          if (active && authData) {
+            setAdminAuthStatus(authData);
           }
         }
       } catch {
-        // Ignore malformed packets or transient signaling issues
+        // Keep defaults if offline
       }
-    };
+
+      if (!active) return;
+      setWebsocketSupported(wsEnabled);
+      await applySnapshotFromEndpoints();
+
+      if (!active) return;
+      if (wsEnabled) {
+        connectWebSocket();
+      } else {
+        startHttpPollingFallback();
+      }
+    }
+
+    void initAppDataAndRealtime();
 
     return () => {
       active = false;
+      if (pollTimer !== null) window.clearInterval(pollTimer);
+      globalWsRef.current?.close();
       globalWsRef.current = null;
-      ws.close();
     };
   }, [acquireCallMedia, cleanupCallResources, createCallPeerConnection]);
 
@@ -717,19 +774,19 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ adminName, passcode }),
       });
-      const data = (await res.json()) as {
+      const parsed = await readApiJson<{
         token?: string;
         status?: AdminAuthStatus;
         error?: string;
-      };
-      if (!res.ok || !data.token) {
-        setAdminAuthError(data.error ?? 'Could not configure admin access.');
+      }>(res, 'Could not configure admin access');
+      if (!parsed.ok || !parsed.data?.token) {
+        setAdminAuthError(parsed.error ?? 'Could not configure admin access.');
         await refreshAdminStatus(null);
         return;
       }
       await completePostAuth(
-        data.token,
-        data.status,
+        parsed.data.token,
+        parsed.data.status,
         PROFILE_PRESETS.Instructor.name,
         'Instructor'
       );
@@ -749,18 +806,18 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode }),
       });
-      const data = (await res.json()) as {
+      const parsed = await readApiJson<{
         token?: string;
         status?: AdminAuthStatus;
         error?: string;
-      };
-      if (!res.ok || !data.token) {
-        setAdminAuthError(data.error ?? 'Unauthorized: invalid admin passcode.');
+      }>(res, 'Could not verify admin passcode');
+      if (!parsed.ok || !parsed.data?.token) {
+        setAdminAuthError(parsed.error ?? 'Unauthorized: invalid admin passcode.');
         return;
       }
       await completePostAuth(
-        data.token,
-        data.status,
+        parsed.data.token,
+        parsed.data.status,
         PROFILE_PRESETS.Instructor.name,
         'Instructor'
       );
@@ -780,35 +837,36 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, passcode }),
       });
-      const data = (await res.json()) as {
+      const parsed = await readApiJson<{
         token?: string;
         status?: AdminAuthStatus;
         user?: ManagedUser;
         error?: string;
-      };
-      if (!res.ok || !data.token || !data.user) {
-        setAdminAuthError(data.error ?? 'Invalid username or passcode.');
+      }>(res, 'Could not sign in');
+      if (!parsed.ok || !parsed.data?.token || !parsed.data?.user) {
+        setAdminAuthError(parsed.error ?? 'Invalid username or passcode.');
         return;
       }
+      const user = parsed.data.user;
       const nextRole: ParticipantRole =
-        data.user.role === 'teacher' || data.user.role === 'admin' ? 'Instructor' : 'Student';
-      const safeAvatar = sanitizeAvatarUrl(data.user.avatarUrl);
-      setUserName(data.user.name);
+        user.role === 'teacher' || user.role === 'admin' ? 'Instructor' : 'Student';
+      const safeAvatar = sanitizeAvatarUrl(user.avatarUrl);
+      setUserName(user.name);
       setUserRole(nextRole);
       setUserAvatarUrl(safeAvatar);
-      if (data.user.grade) setUserGrade(data.user.grade);
-      if (data.user.currentHandled) setUserHandled(data.user.currentHandled);
+      if (user.grade) setUserGrade(user.grade);
+      if (user.currentHandled) setUserHandled(user.currentHandled);
       saveDisplayProfileStorage({
-        name: data.user.name,
+        name: user.name,
         avatarUrl: safeAvatar,
-        grade: data.user.grade,
-        currentHandled: data.user.currentHandled,
+        grade: user.grade,
+        currentHandled: user.currentHandled,
       });
       if (pendingSession) {
-        setPendingDefaultName(data.user.name);
+        setPendingDefaultName(user.name);
         setPendingDefaultRole(nextRole);
       }
-      await completePostAuth(data.token, data.status, data.user.name, nextRole);
+      await completePostAuth(parsed.data.token, parsed.data.status, user.name, nextRole);
     } catch {
       setAdminAuthError('Network error while signing in.');
     } finally {
@@ -833,35 +891,36 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
       });
-      const data = (await res.json()) as {
+      const parsed = await readApiJson<{
         token?: string;
         status?: AdminAuthStatus;
         user?: ManagedUser;
         error?: string;
-      };
-      if (!res.ok || !data.token || !data.user) {
-        setAdminAuthError(data.error ?? 'Registration failed.');
+      }>(res, 'Registration failed');
+      if (!parsed.ok || !parsed.data?.token || !parsed.data?.user) {
+        setAdminAuthError(parsed.error ?? 'Registration failed.');
         return;
       }
+      const user = parsed.data.user;
       const nextRole: ParticipantRole =
-        data.user.role === 'teacher' ? 'Instructor' : 'Student';
-      const safeAvatar = sanitizeAvatarUrl(data.user.avatarUrl);
-      setUserName(data.user.name);
+        user.role === 'teacher' ? 'Instructor' : 'Student';
+      const safeAvatar = sanitizeAvatarUrl(user.avatarUrl);
+      setUserName(user.name);
       setUserRole(nextRole);
       setUserAvatarUrl(safeAvatar);
-      if (data.user.grade) setUserGrade(data.user.grade);
-      if (data.user.currentHandled) setUserHandled(data.user.currentHandled);
+      if (user.grade) setUserGrade(user.grade);
+      if (user.currentHandled) setUserHandled(user.currentHandled);
       saveDisplayProfileStorage({
-        name: data.user.name,
+        name: user.name,
         avatarUrl: safeAvatar,
-        grade: data.user.grade,
-        currentHandled: data.user.currentHandled,
+        grade: user.grade,
+        currentHandled: user.currentHandled,
       });
       if (pendingSession) {
-        setPendingDefaultName(data.user.name);
+        setPendingDefaultName(user.name);
         setPendingDefaultRole(nextRole);
       }
-      await completePostAuth(data.token, data.status, data.user.name, nextRole);
+      await completePostAuth(parsed.data.token, parsed.data.status, user.name, nextRole);
     } catch {
       setAdminAuthError('Network error while registering account.');
     } finally {
@@ -1352,7 +1411,11 @@ export default function App() {
     setCallNotice(null);
     const ws = globalWsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) {
-      setCallNotice('Connecting to live server — please try again in a moment.');
+      setCallNotice(
+        websocketSupported
+          ? 'Connecting to live server — please try again in a moment.'
+          : 'Live 1-on-1 audio/video calls require a persistent WebSocket host. Direct messaging is active right now.'
+      );
       return;
     }
 
@@ -1556,6 +1619,7 @@ export default function App() {
         localStream={localStream}
         authToken={adminToken}
         canSwitchProfiles={canSwitchProfiles}
+        websocketSupported={websocketSupported}
         onRoleChange={(nextRole, nextName) => {
           setUserRole(nextRole);
           setUserName(nextName);

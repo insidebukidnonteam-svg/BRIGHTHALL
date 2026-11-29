@@ -18,6 +18,7 @@ import {
   isSystemScreenShareBlock,
   nextUnreadChatCount,
   normalizeRegistrationOptions,
+  parseApiJsonPayload,
   parseRoomFromSearch,
   PROFILE_PRESETS,
   removeRegistrationOption,
@@ -516,5 +517,43 @@ test('removeRegistrationOption enforces at least one option remaining', () => {
   const removed = removeRegistrationOption(two, 'Grade 9');
   assert.equal(removed.valid, true);
   assert.deepEqual(removed.options, ['Grade 10']);
+});
+
+test('parseApiJsonPayload handles JSON, HTML 404, 413, and error responses cleanly without throwing', () => {
+  const html404 = parseApiJsonPayload({
+    ok: false,
+    status: 404,
+    rawText: '<!doctype html><html><body>Not Found</body></html>',
+    fallbackError: 'Login failed',
+  });
+  assert.equal(html404.ok, false);
+  assert.equal(html404.data, null);
+  assert.match(html404.error ?? '', /404/);
+
+  const tooLarge = parseApiJsonPayload({
+    ok: false,
+    status: 413,
+    rawText: 'Request Entity Too Large',
+    fallbackError: 'Upload failed',
+  });
+  assert.equal(tooLarge.ok, false);
+  assert.match(tooLarge.error ?? '', /too large/i);
+
+  const serverJsonErr = parseApiJsonPayload({
+    ok: false,
+    status: 401,
+    rawText: JSON.stringify({ error: 'Unauthorized: invalid admin passcode.' }),
+    fallbackError: 'Login failed',
+  });
+  assert.equal(serverJsonErr.error, 'Unauthorized: invalid admin passcode.');
+
+  const okJson = parseApiJsonPayload<{ token: string }>({
+    ok: true,
+    status: 200,
+    rawText: JSON.stringify({ token: 'abc.def' }),
+    fallbackError: 'Login failed',
+  });
+  assert.equal(okJson.ok, true);
+  assert.equal(okJson.data?.token, 'abc.def');
 });
 
